@@ -30,17 +30,20 @@ class AdbSyncApp:
         self.destination = tk.StringVar(value="/sdcard/Download")
         self.status = tk.StringVar(value="Connect your Android phone with USB debugging enabled.")
         self.device = None
+        self.device_choice = tk.StringVar(value="")
+        self.device_options = []
         self.mode = tk.StringVar(value="copy_skip")
         self.scan_cache = None
         self.scan_cache_key = None
         self._build()
         self.root.after(100, self._poll_events)
+        self.root.after(250, self._connect)  # Detect attached phones on startup.
 
     def _build(self):
         main = ttk.Frame(self.root, padding=14)
         main.pack(fill="both", expand=True)
         main.columnconfigure(1, weight=1)
-        main.rowconfigure(14, weight=1)
+        main.rowconfigure(13, weight=1)
         ttk.Label(main, text="ADB Folder Sync", font=("Segoe UI", 17, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
         ttk.Label(main, text="ADB executable").grid(row=1, column=0, sticky="w", pady=5)
         ttk.Entry(main, textvariable=self.adb_path).grid(row=1, column=1, sticky="ew", padx=8)
@@ -48,12 +51,21 @@ class AdbSyncApp:
         ttk.Label(main, text="PC source folder").grid(row=2, column=0, sticky="w", pady=5)
         ttk.Entry(main, textvariable=self.source).grid(row=2, column=1, sticky="ew", padx=8)
         ttk.Button(main, text="Browse…", command=self._browse_source).grid(row=2, column=2)
-        ttk.Label(main, text="Phone destination").grid(row=3, column=0, sticky="w", pady=5)
-        ttk.Entry(main, textvariable=self.destination).grid(row=3, column=1, sticky="ew", padx=8)
-        ttk.Button(main, text="Browse phone…", command=self._browse_phone).grid(row=3, column=2)
+        ttk.Label(main, text="Phone connection").grid(row=3, column=0, sticky="w", pady=5)
+        self.connect_btn = ttk.Button(main, text="Connect / Detect phone", command=self._connect)
+        self.connect_btn.grid(row=3, column=1, sticky="w", padx=8)
+        self.device_combo = ttk.Combobox(main, textvariable=self.device_choice, state="disabled", width=34)
+        self.device_combo.grid(row=3, column=2, sticky="ew")
+        self.device_combo.bind("<<ComboboxSelected>>", self._device_selected)
+
+        ttk.Label(main, text="Phone destination").grid(row=4, column=0, sticky="w", pady=5)
+        self.destination_entry = ttk.Entry(main, textvariable=self.destination, state="disabled")
+        self.destination_entry.grid(row=4, column=1, sticky="ew", padx=8)
+        self.phone_browse_btn = ttk.Button(main, text="Browse phone…", command=self._browse_phone, state="disabled")
+        self.phone_browse_btn.grid(row=4, column=2)
 
         mode_frame = ttk.LabelFrame(main, text="Transfer mode (select one)", padding=9)
-        mode_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 8))
+        mode_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 8))
         modes = [
             ("copy_all", "Copy all without scanning (overwrite existing files)"),
             ("copy_skip", "Copy files, skipping anything that already exists"),
@@ -64,9 +76,7 @@ class AdbSyncApp:
             ttk.Checkbutton(mode_frame, text=label, variable=self.mode, onvalue=value, offvalue="", command=lambda v=value: self._select_mode(v)).grid(row=i, column=0, sticky="w", pady=2)
 
         actions = ttk.Frame(main)
-        actions.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 8))
-        self.connect_btn = ttk.Button(actions, text="Connect / Detect phone", command=self._connect)
-        self.connect_btn.pack(side="left")
+        actions.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 8))
         self.scan_btn = ttk.Button(actions, text="Preview scan", command=self._scan)
         self.scan_btn.pack(side="left", padx=8)
         self.copy_btn = ttk.Button(actions, text="Start", command=self._start_transfer)
@@ -74,18 +84,18 @@ class AdbSyncApp:
         self.stop_btn = ttk.Button(actions, text="Stop", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left", padx=8)
 
-        ttk.Label(main, textvariable=self.status, wraplength=830).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 8))
+        ttk.Label(main, textvariable=self.status, wraplength=830).grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 8))
         self.scan_progress_label = tk.StringVar(value="Scan / comparison: not started")
-        ttk.Label(main, textvariable=self.scan_progress_label).grid(row=7, column=0, columnspan=3, sticky="w")
+        ttk.Label(main, textvariable=self.scan_progress_label).grid(row=8, column=0, columnspan=3, sticky="w")
         self.scan_progress = ttk.Progressbar(main, mode="determinate", maximum=100)
-        self.scan_progress.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 8))
+        self.scan_progress.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(2, 8))
         self.copy_progress_label = tk.StringVar(value="Transfer: not started")
-        ttk.Label(main, textvariable=self.copy_progress_label).grid(row=9, column=0, columnspan=3, sticky="w")
+        ttk.Label(main, textvariable=self.copy_progress_label).grid(row=10, column=0, columnspan=3, sticky="w")
         self.copy_progress = ttk.Progressbar(main, mode="determinate", maximum=100)
-        self.copy_progress.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(2, 10))
+        self.copy_progress.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(2, 10))
 
         log_frame = ttk.LabelFrame(main, text="Activity log", padding=8)
-        log_frame.grid(row=14, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
+        log_frame.grid(row=13, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self.log = tk.Text(log_frame, height=13, wrap="none", state="disabled", font=("Consolas", 9))
@@ -95,15 +105,19 @@ class AdbSyncApp:
         self.log.configure(yscrollcommand=yscroll.set)
         ttk.Label(main, text=("Adaptive mode starts at 3 workers, calibrates with larger samples, and retests occasionally. ETA uses observed transfer speed. "
                               "Skip modes check destination filename existence (not file contents). Move modes remove a PC original only after its copy succeeds. "
-                              "Nothing on the phone is deleted."), foreground="#555", wraplength=830).grid(row=15, column=0, columnspan=3, sticky="w", pady=(9, 0))
+                              "Nothing on the phone is deleted."), foreground="#555", wraplength=830).grid(row=12, column=0, columnspan=3, sticky="w", pady=(9, 0))
 
     def _select_mode(self, value):
         self.mode.set(value)
 
     def _log(self, text):
         self.log.configure(state="normal")
+        # Follow new output only when the reader was already at the bottom.
+        _, last = self.log.yview()
+        follow_tail = last >= 0.999
         self.log.insert("end", text + "\n")
-        self.log.see("end")
+        if follow_tail:
+            self.log.see("end")
         self.log.configure(state="disabled")
 
     def _browse_adb(self):
@@ -124,7 +138,11 @@ class AdbSyncApp:
     def _adb(self, *args, timeout=60):
         exe = self.adb_path.get().strip() or "adb"
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
+        command = [exe]
+        if args and args[0] != "devices" and self.device:
+            command.extend(["-s", self.device])
+        command.extend(args)
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
 
     def _shell(self, command, timeout=60):
         return self._adb("shell", command, timeout=timeout)
@@ -165,14 +183,47 @@ class AdbSyncApp:
                 bits = line.strip().split()
                 if len(bits) >= 2 and bits[1] == "device":
                     devices.append(bits[0])
+            self.events.put(("devices", devices))
             if not devices:
-                raise RuntimeError("No authorized device found. Enable USB debugging and accept the phone's authorization prompt.")
-            self.device = devices[0]
-            self._invalidate_cache()
-            self.events.put(("log", f"Connected: {self.device}"))
-            self._finish(f"Connected to {self.device}")
+                self._finish("No authorized phone found. Enable USB debugging and accept the phone's authorization prompt.")
+            elif len(devices) == 1:
+                self._finish(f"Connected to {devices[0]}")
+            else:
+                self._finish(f"Found {len(devices)} phones. Select one from the dropdown.")
         except Exception as e:
+            self.events.put(("devices", []))
             self._finish(f"Connection failed: {e}")
+
+    def _apply_devices(self, devices):
+        previous = self.device
+        self.device_options = list(devices)
+        self.device_combo["values"] = self.device_options
+        if len(devices) == 1:
+            self.device = devices[0]
+            self.device_choice.set(devices[0])
+        elif len(devices) > 1:
+            self.device = previous if previous in devices else None
+            self.device_choice.set(self.device or "")
+            self.device_combo.configure(state="readonly")
+        else:
+            self.device = None
+            self.device_choice.set("")
+        self.device_combo.configure(state="readonly" if len(devices) > 1 else "disabled")
+        enabled = self.device is not None
+        self.destination_entry.configure(state="normal" if enabled else "disabled")
+        self.phone_browse_btn.configure(state="normal" if enabled else "disabled")
+        if self.device != previous:
+            self._invalidate_cache()
+
+    def _device_selected(self, _event=None):
+        selected = self.device_choice.get().strip()
+        self.device = selected if selected in self.device_options else None
+        enabled = self.device is not None
+        self.destination_entry.configure(state="normal" if enabled else "disabled")
+        self.phone_browse_btn.configure(state="normal" if enabled else "disabled")
+        self._invalidate_cache()
+        if self.device:
+            self.status.set(f"Selected phone: {self.device}")
 
     def _validate(self):
         src = self.source.get().strip()
@@ -265,12 +316,23 @@ class AdbSyncApp:
             "move_all": "Copy every source file, then delete each PC original only after successful copy. No existence scan.",
             "move_skip": "Copy only files whose destination path is missing, then delete only successfully copied PC originals.",
         }
-        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\nAdaptive transfer speed testing will start at 1 worker and may increase to 8. Continue?"):
+        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\nAdaptive transfer speed testing starts at 3 workers and may increase to 8. Continue?"):
             return
         cache = None
         if mode in ("copy_skip", "move_skip") and self.scan_cache_key == self._cache_key(src, dest):
             cache = dict(self.scan_cache or {})
         self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache), True)
+
+    @staticmethod
+    def _format_size(num_bytes):
+        value = float(max(0, num_bytes))
+        units = ("bytes", "KB", "MB", "GB", "TB", "PB")
+        for unit in units:
+            if value < 1024 or unit == units[-1]:
+                if unit == "bytes":
+                    return f"{int(value):,} bytes"
+                return f"{value:.1f} {unit}"
+            value /= 1024
 
     @staticmethod
     def _format_duration(seconds):
@@ -412,14 +474,14 @@ class AdbSyncApp:
                         eta = self._format_duration(remaining_bytes / rate_total) if rate_total > 0 else "calculating…"
                         pct = (processed + skipped) * 100 // max(total, 1)
                         label_text = (f"Processed: {processed + skipped}/{total} ({pct}%) · Copied: {copied} "
-                            f"({bytes_copied:,} B) · Skipped: {skipped} · Failed: {failed} · ETA: {eta}")
+                            f"({self._format_size(bytes_copied)}) · Skipped: {skipped} · Failed: {failed} · ETA: {eta}")
                         self.events.put(("copy_progress", (processed + skipped, max(total, 1),
                             bytes_copied, total_source_bytes, label_text)))
 
                 elapsed = max(time.monotonic() - stage_start, 0.001)
                 rate = stage_success_bytes / elapsed if stage_success_bytes else 0.0
                 self.events.put(("log", f"{label}: {worker_count} worker(s), {len(batch)} file(s), "
-                    f"{stage_success_bytes:,} successfully copied bytes in {elapsed:.1f}s — {rate:,.0f} bytes/sec."))
+                    f"{self._format_size(stage_success_bytes)} copied in {elapsed:.1f}s — {self._format_size(rate)}/sec."))
                 return rate
 
             index = 0
@@ -482,7 +544,7 @@ class AdbSyncApp:
 
             if self.cancel_event.is_set():
                 raise InterruptedError
-            self._finish(f"Finished. Copied: {copied} ({bytes_copied:,} bytes); skipped: {skipped}; failed: {failed}.")
+            self._finish(f"Finished. Copied: {copied} ({self._format_size(bytes_copied)}); skipped: {skipped}; failed: {failed}.")
         except InterruptedError:
             self._finish(f"Stopped. Completed copies are kept; remaining files were not processed. Copied: {copied}; skipped: {skipped}; failed: {failed}.")
         except Exception as e:
@@ -544,6 +606,8 @@ class AdbSyncApp:
                 kind, value = self.events.get_nowait()
                 if kind == "log":
                     self._log(value)
+                elif kind == "devices":
+                    self._apply_devices(value)
                 elif kind == "status":
                     self.status.set(value)
                 elif kind == "scan_progress":
