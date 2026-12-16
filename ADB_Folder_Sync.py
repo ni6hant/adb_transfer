@@ -33,6 +33,8 @@ class AdbSyncApp:
         self.device_choice = tk.StringVar(value="")
         self.device_options = []
         self.mode = tk.StringVar(value="copy_skip")
+        self.selected_workers = tk.IntVar(value=3)
+        self.worker_override = tk.BooleanVar(value=False)
         self.scan_cache = None
         self.scan_cache_key = None
         self._build()
@@ -43,7 +45,7 @@ class AdbSyncApp:
         main = ttk.Frame(self.root, padding=14)
         main.pack(fill="both", expand=True)
         main.columnconfigure(1, weight=1)
-        main.rowconfigure(13, weight=1)
+        main.rowconfigure(14, weight=1)
         ttk.Label(main, text="ADB Folder Sync", font=("Segoe UI", 17, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
         ttk.Label(main, text="ADB executable").grid(row=1, column=0, sticky="w", pady=5)
         ttk.Entry(main, textvariable=self.adb_path).grid(row=1, column=1, sticky="ew", padx=8)
@@ -94,8 +96,23 @@ class AdbSyncApp:
         self.copy_progress = ttk.Progressbar(main, mode="determinate", maximum=100)
         self.copy_progress.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(2, 10))
 
+        worker_frame = ttk.LabelFrame(main, text="Transfer workers", padding=8)
+        worker_frame.grid(row=13, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        ttk.Label(worker_frame, text="Manual worker selection:").pack(side="left", padx=(0, 8))
+        self.worker_buttons = []
+        for count in range(1, MAX_WORKERS + 1):
+            button = ttk.Radiobutton(worker_frame, text=str(count), value=count,
+                                     variable=self.selected_workers, style="Toolbutton")
+            button.pack(side="left", padx=1)
+            self.worker_buttons.append(button)
+        self.override_check = ttk.Checkbutton(worker_frame, text="Override auto worker calculation",
+                                              variable=self.worker_override)
+        self.override_check.pack(side="left", padx=(12, 6))
+        self.workers_status = tk.StringVar(value="Workers active: 0 / 3")
+        ttk.Label(worker_frame, textvariable=self.workers_status, font=("Segoe UI", 9, "bold")).pack(side="right", padx=6)
+
         log_frame = ttk.LabelFrame(main, text="Activity log", padding=8)
-        log_frame.grid(row=13, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
+        log_frame.grid(row=14, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self.log = tk.Text(log_frame, height=13, wrap="none", state="disabled", font=("Consolas", 9))
@@ -158,7 +175,7 @@ class AdbSyncApp:
 
     def _set_buttons(self, enabled, stoppable=False):
         state = "normal" if enabled else "disabled"
-        for b in (self.connect_btn, self.scan_btn, self.copy_btn):
+        for b in (self.connect_btn, self.scan_btn, self.copy_btn, *self.worker_buttons, self.override_check):
             b.configure(state=state)
         self.stop_btn.configure(state="normal" if (not enabled and stoppable) else "disabled")
 
@@ -316,12 +333,16 @@ class AdbSyncApp:
             "move_all": "Copy every source file, then delete each PC original only after successful copy. No existence scan.",
             "move_skip": "Copy only files whose destination path is missing, then delete only successfully copied PC originals.",
         }
-        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\nAdaptive transfer speed testing starts at 3 workers and may increase to 8. Continue?"):
+        override = self.worker_override.get()
+        selected_workers = self.selected_workers.get()
+        worker_note = (f"Manual override: use exactly {selected_workers} worker(s); automatic tuning is disabled."
+                       if override else "Adaptive mode will choose the worker count automatically. The number buttons are used only when override is checked.")
+        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\n" + worker_note + "\n\nContinue?"):
             return
         cache = None
         if mode in ("copy_skip", "move_skip") and self.scan_cache_key == self._cache_key(src, dest):
             cache = dict(self.scan_cache or {})
-        self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache), True)
+        self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache, override, selected_workers), True)
 
     @staticmethod
     def _format_size(num_bytes):
@@ -350,7 +371,7 @@ class AdbSyncApp:
         parts.append(f"{seconds}s")
         return " ".join(parts)
 
-    def _transfer_worker(self, src, dest, mode, cached_scan):
+    def _transfer_worker(self, src, dest, mode, cached_scan, worker_override=False, selected_workers=3):
         copied = skipped = failed = 0
         bytes_copied = attempted_bytes = 0
         try:
@@ -401,8 +422,12 @@ class AdbSyncApp:
             consecutive_probe_wins = 0
             next_retest_at = 1000
             first_probe = True
-            self.events.put(("log", f"Starting adaptive transfer: {len(jobs)} file(s), {workers} workers. "
-                "Calibration uses larger samples; worker count will not be reduced because of one noisy result."))
+            if worker_override:
+                workers = max(1, min(MAX_WORKERS, int(selected_workers)))
+                self.events.put(("log", f"Manual worker override enabled: using exactly {workers} worker(s); automatic tuning is off."))
+            else:
+                self.events.put(("log", f"Starting adaptive transfer: {len(jobs)} file(s), {workers} workers. "
+                    "Calibration uses larger samples; worker count will not be reduced because of one noisy result."))
 
             def make_batch(start, worker_count):
                 # Aim for at least 64 MiB and 8 files per worker, capped at 96 files.
@@ -423,22 +448,34 @@ class AdbSyncApp:
                 stage_start = time.monotonic()
                 stage_success_bytes = 0
                 stage_attempted_bytes = 0
+                active_lock = threading.Lock()
+                active_workers = 0
+                self.events.put(("workers_status", (0, worker_count)))
 
                 def do_one(job):
-                    local, rel = job
-                    if self.cancel_event.is_set():
-                        return job, 0, "cancelled", None
-                    size = os.path.getsize(local)
+                    nonlocal active_workers
+                    with active_lock:
+                        active_workers += 1
+                        self.events.put(("workers_status", (active_workers, worker_count)))
                     try:
-                        self._push_one(local, posixpath.join(dest, rel))
-                        if is_move:
-                            try:
-                                os.remove(local)
-                            except OSError as exc:
-                                return job, size, "copied_remove_failed", str(exc)
-                        return job, size, "copied", None
-                    except Exception as exc:
-                        return job, size, "failed", str(exc)
+                        local, rel = job
+                        if self.cancel_event.is_set():
+                            return job, 0, "cancelled", None
+                        size = os.path.getsize(local)
+                        try:
+                            self._push_one(local, posixpath.join(dest, rel))
+                            if is_move:
+                                try:
+                                    os.remove(local)
+                                except OSError as exc:
+                                    return job, size, "copied_remove_failed", str(exc)
+                            return job, size, "copied", None
+                        except Exception as exc:
+                            return job, size, "failed", str(exc)
+                    finally:
+                        with active_lock:
+                            active_workers -= 1
+                            self.events.put(("workers_status", (active_workers, worker_count)))
 
                 with ThreadPoolExecutor(max_workers=worker_count) as pool:
                     futures = [pool.submit(do_one, job) for job in batch]
@@ -485,62 +522,71 @@ class AdbSyncApp:
                 return rate
 
             index = 0
-            # Initial calibration: establish a 3-worker baseline, then test 4, 5, ...
-            while index < len(jobs):
-                if self.cancel_event.is_set():
-                    raise InterruptedError
-                batch = make_batch(index, workers)
-                rate = process_batch(batch, workers, "Calibration")
-                index += len(batch)
-                if best_rate is None:
-                    best_rate = rate
-                    if workers < MAX_WORKERS and index < len(jobs):
-                        workers += 1
-                        continue
+            if worker_override:
+                # Fixed worker count: no calibration or periodic probes.
+                while index < len(jobs):
+                    if self.cancel_event.is_set():
+                        raise InterruptedError
+                    batch = make_batch(index, workers)
+                    process_batch(batch, workers, "Manual override transfer")
+                    index += len(batch)
+            else:
+                # Initial calibration: establish a 3-worker baseline, then test 4, 5, ...
+                while index < len(jobs):
+                    if self.cancel_event.is_set():
+                        raise InterruptedError
+                    batch = make_batch(index, workers)
+                    rate = process_batch(batch, workers, "Calibration")
+                    index += len(batch)
+                    if best_rate is None:
+                        best_rate = rate
+                        if workers < MAX_WORKERS and index < len(jobs):
+                            workers += 1
+                            continue
+                        break
+
+                    gain = (rate - best_rate) / max(best_rate, 1)
+                    if gain >= MIN_GAIN:
+                        best_rate = rate
+                        self.events.put(("log", f"Calibration accepted: {workers} workers are {gain*100:.1f}% faster."))
+                        if workers < MAX_WORKERS and index < len(jobs):
+                            workers += 1
+                            continue
+                    else:
+                        self.events.put(("log", f"Calibration plateau: {gain*100:.1f}% improvement. Keeping {workers-1} workers."))
+                        workers -= 1
                     break
 
-                gain = (rate - best_rate) / max(best_rate, 1)
-                if gain >= MIN_GAIN:
-                    best_rate = rate
-                    self.events.put(("log", f"Calibration accepted: {workers} workers are {gain*100:.1f}% faster."))
-                    if workers < MAX_WORKERS and index < len(jobs):
-                        workers += 1
-                        continue
-                else:
-                    self.events.put(("log", f"Calibration plateau: {gain*100:.1f}% improvement. Keeping {workers-1} workers."))
-                    workers -= 1
-                break
+                # Main transfer: hold the chosen count. Every 1,000 completed files,
+                # test one additional worker with a large batch. Require two successful
+                # probes before promoting, and never downgrade on a single noisy result.
+                while index < len(jobs):
+                    if self.cancel_event.is_set():
+                        raise InterruptedError
+                    probe = (processed >= next_retest_at and workers < MAX_WORKERS)
+                    test_workers = workers + 1 if probe else workers
+                    batch = make_batch(index, test_workers)
+                    rate = process_batch(batch, test_workers, "Periodic tuning test" if probe else "Transfer")
+                    index += len(batch)
 
-            # Main transfer: hold the chosen count. Every 1,000 completed files,
-            # test one additional worker with a large batch. Require two successful
-            # probes before promoting, and never downgrade on a single noisy result.
-            while index < len(jobs):
-                if self.cancel_event.is_set():
-                    raise InterruptedError
-                probe = (processed >= next_retest_at and workers < MAX_WORKERS)
-                test_workers = workers + 1 if probe else workers
-                batch = make_batch(index, test_workers)
-                rate = process_batch(batch, test_workers, "Periodic tuning test" if probe else "Transfer")
-                index += len(batch)
-
-                if probe:
-                    gain = (rate - best_rate) / max(best_rate or 0, 1)
-                    if gain >= MIN_GAIN:
-                        consecutive_probe_wins += 1
-                        self.events.put(("log", f"Extra worker test: {gain*100:.1f}% faster "
-                            f"({consecutive_probe_wins}/2 confirmations)."))
-                        if consecutive_probe_wins >= 2:
-                            workers = test_workers
-                            best_rate = rate
+                    if probe:
+                        gain = (rate - best_rate) / max(best_rate or 0, 1)
+                        if gain >= MIN_GAIN:
+                            consecutive_probe_wins += 1
+                            self.events.put(("log", f"Extra worker test: {gain*100:.1f}% faster "
+                                f"({consecutive_probe_wins}/2 confirmations)."))
+                            if consecutive_probe_wins >= 2:
+                                workers = test_workers
+                                best_rate = rate
+                                consecutive_probe_wins = 0
+                                self.events.put(("log", f"Promoted to {workers} workers; keeping this count."))
+                        else:
                             consecutive_probe_wins = 0
-                            self.events.put(("log", f"Promoted to {workers} workers; keeping this count."))
-                    else:
-                        consecutive_probe_wins = 0
-                        self.events.put(("log", f"No reliable gain ({gain*100:.1f}%). Keeping {workers} workers."))
-                    next_retest_at = processed + 1000
-                elif rate > 0:
-                    # Smooth the baseline to follow changing transfer conditions.
-                    best_rate = rate if best_rate is None else (0.75 * best_rate + 0.25 * rate)
+                            self.events.put(("log", f"No reliable gain ({gain*100:.1f}%). Keeping {workers} workers."))
+                        next_retest_at = processed + 1000
+                    elif rate > 0:
+                        # Smooth the baseline to follow changing transfer conditions.
+                        best_rate = rate if best_rate is None else (0.75 * best_rate + 0.25 * rate)
 
             if self.cancel_event.is_set():
                 raise InterruptedError
@@ -615,6 +661,9 @@ class AdbSyncApp:
                     self.scan_progress["maximum"] = total
                     self.scan_progress["value"] = current
                     self.scan_progress_label.set(label)
+                elif kind == "workers_status":
+                    active, configured = value
+                    self.workers_status.set(f"Workers active: {active} / {configured}")
                 elif kind == "copy_progress":
                     current, total, done_bytes, total_bytes, label = value
                     self.copy_progress["maximum"] = total
@@ -625,6 +674,7 @@ class AdbSyncApp:
                     self._log(value)
                     self.busy = False
                     self._set_buttons(True)
+                    self.workers_status.set("Workers active: 0 / idle")
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
