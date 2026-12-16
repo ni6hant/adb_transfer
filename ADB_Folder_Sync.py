@@ -20,7 +20,7 @@ class AdbSyncApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("880x790")
+        self.root.geometry("900x810")
         self.root.minsize(740, 660)
         self.events = queue.Queue()
         self.busy = False
@@ -93,7 +93,7 @@ class AdbSyncApp:
         yscroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         yscroll.grid(row=0, column=1, sticky="ns")
         self.log.configure(yscrollcommand=yscroll.set)
-        ttk.Label(main, text=("Adaptive mode starts at 1 worker, tests higher counts in stages, and keeps the fastest measured setting. "
+        ttk.Label(main, text=("Adaptive mode starts at 3 workers, calibrates with larger samples, and retests occasionally. ETA uses observed transfer speed. "
                               "Skip modes check destination filename existence (not file contents). Move modes remove a PC original only after its copy succeeds. "
                               "Nothing on the phone is deleted."), foreground="#555", wraplength=830).grid(row=15, column=0, columnspan=3, sticky="w", pady=(9, 0))
 
@@ -272,26 +272,45 @@ class AdbSyncApp:
             cache = dict(self.scan_cache or {})
         self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache), True)
 
+    @staticmethod
+    def _format_duration(seconds):
+        seconds = max(0, int(seconds))
+        days, seconds = divmod(seconds, 86400)
+        hours, seconds = divmod(seconds, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        parts = []
+        if days:
+            parts.append(f"{days}d")
+        if hours or days:
+            parts.append(f"{hours}h")
+        if minutes or hours or days:
+            parts.append(f"{minutes}m")
+        parts.append(f"{seconds}s")
+        return " ".join(parts)
+
     def _transfer_worker(self, src, dest, mode, cached_scan):
         copied = skipped = failed = 0
-        bytes_copied = 0
+        bytes_copied = attempted_bytes = 0
         try:
             self.events.put(("status", "Preparing destination…"))
             self._ensure_remote_dir(dest)
             files = list(self._walk_files(src))
             if self.cancel_event.is_set():
                 raise InterruptedError
+
             total = len(files)
             is_move, skip_existing = mode.startswith("move"), mode.endswith("skip")
             total_source_bytes = sum(os.path.getsize(p) for p in files)
-            self.events.put(("copy_progress", (0, max(total, 1), 0, total_source_bytes, f"Transfer: 0/{total} files · 0 B / {total_source_bytes:,} B")))
+            self.events.put(("copy_progress", (0, max(total, 1), 0, total_source_bytes,
+                f"Transfer: 0/{total} files · ETA: calculating…")))
 
-            # Resolve skip decisions once. A completed manual preview is reused as-is.
+            # Resolve skip decisions once. A completed manual preview is reused.
             jobs = []
             exists_count = 0
             if skip_existing:
                 cached = cached_scan is not None
-                self.events.put(("scan_progress", (0, max(total, 1), "Scan: reusing completed preview" if cached else "Checking destination files…")))
+                self.events.put(("scan_progress", (0, max(total, 1),
+                    "Scan: reusing completed preview" if cached else "Checking destination files…")))
                 for i, local in enumerate(files, 1):
                     if self.cancel_event.is_set():
                         raise InterruptedError
@@ -300,111 +319,166 @@ class AdbSyncApp:
                     exists_count += int(exists)
                     if not exists:
                         jobs.append((local, rel))
-                    if i % 2 == 0 or i == total:
-                        self.events.put(("scan_progress", (i, max(total, 1), f"Checking destination: {i}/{total} files ({i*100//max(total,1)}%)")))
-                self.events.put(("log", f"Destination check complete: {exists_count} already exist; {len(jobs)} need copying."))
+                    if i % 25 == 0 or i == total:
+                        self.events.put(("scan_progress", (i, max(total, 1),
+                            f"Checking destination: {i}/{total} files ({i*100//max(total,1)}%)")))
                 skipped = exists_count
+                self.events.put(("log", f"Destination check complete: {exists_count} already exist; {len(jobs)} need copying."))
             else:
                 jobs = [(p, os.path.relpath(p, src).replace("\\", "/")) for p in files]
                 self.events.put(("scan_progress", (total, max(total, 1), f"Scan: not needed ({total} files)")))
 
             if self.cancel_event.is_set():
                 raise InterruptedError
-            processed = skipped
-            best_rate = None
-            workers = 1
-            index = 0
-            self.events.put(("log", f"Starting adaptive transfer: {len(jobs)} file(s), 1 worker. Each stage tests a larger worker count; at least {MIN_GAIN*100:.0f}% improvement is required to scale up."))
 
-            while index < len(jobs):
-                if self.cancel_event.is_set():
-                    raise InterruptedError
-                # Each stage samples three files per active worker, reducing noise
-                # while keeping the tuning overhead reasonable.
-                batch_size = min(len(jobs) - index, BATCHES_PER_STAGE * workers)
-                batch = jobs[index:index + batch_size]
-                stage_bytes = sum(os.path.getsize(p) for p, _ in batch)
+            jobs_total_bytes = sum(os.path.getsize(p) for p, _ in jobs)
+            processed = 0
+            transfer_started = time.monotonic()
+            workers = min(3, MAX_WORKERS)  # Good starting point from the first device test.
+            best_rate = None
+            consecutive_probe_wins = 0
+            next_retest_at = 1000
+            first_probe = True
+            self.events.put(("log", f"Starting adaptive transfer: {len(jobs)} file(s), {workers} workers. "
+                "Calibration uses larger samples; worker count will not be reduced because of one noisy result."))
+
+            def make_batch(start, worker_count):
+                # Aim for at least 64 MiB and 8 files per worker, capped at 96 files.
+                min_files = min(96, max(24, worker_count * 8))
+                target_bytes = 64 * 1024 * 1024
+                end = start
+                batch_bytes = 0
+                while end < len(jobs) and end - start < 96:
+                    size = os.path.getsize(jobs[end][0])
+                    batch_bytes += size
+                    end += 1
+                    if end - start >= min_files and batch_bytes >= target_bytes:
+                        break
+                return jobs[start:end]
+
+            def process_batch(batch, worker_count, label):
+                nonlocal copied, failed, processed, bytes_copied, attempted_bytes
                 stage_start = time.monotonic()
-                stage_copied = stage_failed = stage_success_bytes = 0
+                stage_success_bytes = 0
+                stage_attempted_bytes = 0
 
                 def do_one(job):
                     local, rel = job
                     if self.cancel_event.is_set():
-                        return (job, 0, "cancelled", None)
-                    remote = posixpath.join(dest, rel)
+                        return job, 0, "cancelled", None
                     size = os.path.getsize(local)
                     try:
-                        self._push_one(local, remote)
+                        self._push_one(local, posixpath.join(dest, rel))
                         if is_move:
                             try:
                                 os.remove(local)
-                            except OSError as e:
-                                return (job, size, "copied_remove_failed", str(e))
-                        return (job, size, "copied", None)
-                    except Exception as e:
-                        return (job, 0, "failed", str(e))
+                            except OSError as exc:
+                                return job, size, "copied_remove_failed", str(exc)
+                        return job, size, "copied", None
+                    except Exception as exc:
+                        return job, size, "failed", str(exc)
 
-                with ThreadPoolExecutor(max_workers=workers) as pool:
+                with ThreadPoolExecutor(max_workers=worker_count) as pool:
                     futures = [pool.submit(do_one, job) for job in batch]
                     for future in as_completed(futures):
-                        if self.cancel_event.is_set():
-                            # Let already-running ADB commands finish safely.
-                            pass
                         job, size, result, error = future.result()
                         local, rel = job
+                        if result == "cancelled":
+                            self.events.put(("log", f"NOT STARTED (stopped): {rel}"))
+                            continue
                         processed += 1
+                        attempted_bytes += size
+                        stage_attempted_bytes += size
                         if result == "copied":
                             copied += 1
-                            stage_copied += 1
-                            stage_success_bytes += size
                             bytes_copied += size
+                            stage_success_bytes += size
                             self.events.put(("log", f"COPIED: {rel}"))
                             if is_move:
                                 self.events.put(("log", f"REMOVED PC ORIGINAL: {rel}"))
                         elif result == "copied_remove_failed":
                             copied += 1
                             failed += 1
-                            stage_copied += 1
-                            stage_success_bytes += size
                             bytes_copied += size
+                            stage_success_bytes += size
                             self.events.put(("log", f"COPIED BUT COULD NOT REMOVE SOURCE: {rel} — {error}"))
-                        elif result == "failed":
-                            failed += 1
-                            stage_failed += 1
-                            self.events.put(("log", f"FAILED: {rel} — {error}"))
                         else:
-                            self.events.put(("log", f"NOT STARTED (stopped): {rel}"))
-                        pct = processed * 100 // max(total, 1)
-                        self.events.put(("copy_progress", (processed, max(total, 1), bytes_copied, total_source_bytes,
-                            f"Processed: {processed}/{total} ({pct}%) · Copied: {copied} ({bytes_copied:,} B) · Skipped: {skipped} · Failed: {failed}")))
+                            failed += 1
+                            self.events.put(("log", f"FAILED: {rel} — {error}"))
+
+                        elapsed_total = max(time.monotonic() - transfer_started, 0.1)
+                        rate_total = bytes_copied / elapsed_total
+                        remaining_bytes = max(0, jobs_total_bytes - attempted_bytes)
+                        eta = self._format_duration(remaining_bytes / rate_total) if rate_total > 0 else "calculating…"
+                        pct = (processed + skipped) * 100 // max(total, 1)
+                        label_text = (f"Processed: {processed + skipped}/{total} ({pct}%) · Copied: {copied} "
+                            f"({bytes_copied:,} B) · Skipped: {skipped} · Failed: {failed} · ETA: {eta}")
+                        self.events.put(("copy_progress", (processed + skipped, max(total, 1),
+                            bytes_copied, total_source_bytes, label_text)))
 
                 elapsed = max(time.monotonic() - stage_start, 0.001)
-                rate = (stage_success_bytes / elapsed) if stage_success_bytes else 0.0
-                self.events.put(("log", f"Adaptive test: {workers} worker(s), {batch_size} file(s), {stage_success_bytes:,} successfully copied bytes in {elapsed:.1f}s — {rate:,.0f} bytes/sec."))
-                index += batch_size
+                rate = stage_success_bytes / elapsed if stage_success_bytes else 0.0
+                self.events.put(("log", f"{label}: {worker_count} worker(s), {len(batch)} file(s), "
+                    f"{stage_success_bytes:,} successfully copied bytes in {elapsed:.1f}s — {rate:,.0f} bytes/sec."))
+                return rate
 
+            index = 0
+            # Initial calibration: establish a 3-worker baseline, then test 4, 5, ...
+            while index < len(jobs):
                 if self.cancel_event.is_set():
                     raise InterruptedError
+                batch = make_batch(index, workers)
+                rate = process_batch(batch, workers, "Calibration")
+                index += len(batch)
                 if best_rate is None:
                     best_rate = rate
-                elif workers > 1:
-                    gain = (rate - best_rate) / max(best_rate, 1)
-                    if gain < MIN_GAIN:
-                        workers -= 1
-                        self.events.put(("log", f"Diminishing returns: gain was {gain*100:.1f}% (below {MIN_GAIN*100:.0f}%). Using {workers} worker(s) for the remaining files."))
-                        # best_rate remains the last accepted stage's rate.
-                    else:
-                        best_rate = rate
-                        self.events.put(("log", f"Scaling accepted: {gain*100:.1f}% faster. Testing {min(workers+1, MAX_WORKERS)} worker(s) next."))
-                if workers < MAX_WORKERS and index < len(jobs) and (best_rate is not None):
-                    # Increase by one for the next measured stage.
-                    if 'gain' not in locals() or gain >= MIN_GAIN or workers == 1:
+                    if workers < MAX_WORKERS and index < len(jobs):
                         workers += 1
-                if workers > MAX_WORKERS:
-                    workers = MAX_WORKERS
-                # Reset stage-local comparison marker after each decision.
-                if 'gain' in locals():
-                    del gain
+                        continue
+                    break
+
+                gain = (rate - best_rate) / max(best_rate, 1)
+                if gain >= MIN_GAIN:
+                    best_rate = rate
+                    self.events.put(("log", f"Calibration accepted: {workers} workers are {gain*100:.1f}% faster."))
+                    if workers < MAX_WORKERS and index < len(jobs):
+                        workers += 1
+                        continue
+                else:
+                    self.events.put(("log", f"Calibration plateau: {gain*100:.1f}% improvement. Keeping {workers-1} workers."))
+                    workers -= 1
+                break
+
+            # Main transfer: hold the chosen count. Every 1,000 completed files,
+            # test one additional worker with a large batch. Require two successful
+            # probes before promoting, and never downgrade on a single noisy result.
+            while index < len(jobs):
+                if self.cancel_event.is_set():
+                    raise InterruptedError
+                probe = (processed >= next_retest_at and workers < MAX_WORKERS)
+                test_workers = workers + 1 if probe else workers
+                batch = make_batch(index, test_workers)
+                rate = process_batch(batch, test_workers, "Periodic tuning test" if probe else "Transfer")
+                index += len(batch)
+
+                if probe:
+                    gain = (rate - best_rate) / max(best_rate or 0, 1)
+                    if gain >= MIN_GAIN:
+                        consecutive_probe_wins += 1
+                        self.events.put(("log", f"Extra worker test: {gain*100:.1f}% faster "
+                            f"({consecutive_probe_wins}/2 confirmations)."))
+                        if consecutive_probe_wins >= 2:
+                            workers = test_workers
+                            best_rate = rate
+                            consecutive_probe_wins = 0
+                            self.events.put(("log", f"Promoted to {workers} workers; keeping this count."))
+                    else:
+                        consecutive_probe_wins = 0
+                        self.events.put(("log", f"No reliable gain ({gain*100:.1f}%). Keeping {workers} workers."))
+                    next_retest_at = processed + 1000
+                elif rate > 0:
+                    # Smooth the baseline to follow changing transfer conditions.
+                    best_rate = rate if best_rate is None else (0.75 * best_rate + 0.25 * rate)
 
             if self.cancel_event.is_set():
                 raise InterruptedError
