@@ -4,11 +4,16 @@ import queue
 import shlex
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "ADB Folder Sync"
 ADB_DEFAULT = "adb"
+MAX_WORKERS = 8
+BATCHES_PER_STAGE = 3
+MIN_GAIN = 0.12  # Require at least 12% throughput improvement to add workers.
 
 
 class AdbSyncApp:
@@ -26,7 +31,6 @@ class AdbSyncApp:
         self.status = tk.StringVar(value="Connect your Android phone with USB debugging enabled.")
         self.device = None
         self.mode = tk.StringVar(value="copy_skip")
-        # Completed manual preview: (source, destination, device) -> {relative_path: exists}
         self.scan_cache = None
         self.scan_cache_key = None
         self._build()
@@ -37,9 +41,7 @@ class AdbSyncApp:
         main.pack(fill="both", expand=True)
         main.columnconfigure(1, weight=1)
         main.rowconfigure(14, weight=1)
-        ttk.Label(main, text="ADB Folder Sync", font=("Segoe UI", 17, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
-
+        ttk.Label(main, text="ADB Folder Sync", font=("Segoe UI", 17, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
         ttk.Label(main, text="ADB executable").grid(row=1, column=0, sticky="w", pady=5)
         ttk.Entry(main, textvariable=self.adb_path).grid(row=1, column=1, sticky="ew", padx=8)
         ttk.Button(main, text="Browse…", command=self._browse_adb).grid(row=1, column=2)
@@ -59,9 +61,7 @@ class AdbSyncApp:
             ("move_skip", "Move files, skipping anything that already exists"),
         ]
         for i, (value, label) in enumerate(modes):
-            ttk.Checkbutton(mode_frame, text=label, variable=self.mode, onvalue=value,
-                            offvalue="", command=lambda v=value: self._select_mode(v)).grid(
-                row=i, column=0, sticky="w", pady=2)
+            ttk.Checkbutton(mode_frame, text=label, variable=self.mode, onvalue=value, offvalue="", command=lambda v=value: self._select_mode(v)).grid(row=i, column=0, sticky="w", pady=2)
 
         actions = ttk.Frame(main)
         actions.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 8))
@@ -74,8 +74,7 @@ class AdbSyncApp:
         self.stop_btn = ttk.Button(actions, text="Stop", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left", padx=8)
 
-        ttk.Label(main, textvariable=self.status, wraplength=830).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(4, 8))
+        ttk.Label(main, textvariable=self.status, wraplength=830).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 8))
         self.scan_progress_label = tk.StringVar(value="Scan / comparison: not started")
         ttk.Label(main, textvariable=self.scan_progress_label).grid(row=7, column=0, columnspan=3, sticky="w")
         self.scan_progress = ttk.Progressbar(main, mode="determinate", maximum=100)
@@ -94,13 +93,11 @@ class AdbSyncApp:
         yscroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
         yscroll.grid(row=0, column=1, sticky="ns")
         self.log.configure(yscrollcommand=yscroll.set)
-        ttk.Label(main, text=("Skip modes check destination filename existence (not file contents). "
-                              "Move modes delete a PC original only after ADB confirms that file copied successfully. "
-                              "Nothing on the phone is deleted."),
-                  foreground="#555", wraplength=830).grid(row=15, column=0, columnspan=3, sticky="w", pady=(9, 0))
+        ttk.Label(main, text=("Adaptive mode starts at 1 worker, tests higher counts in stages, and keeps the fastest measured setting. "
+                              "Skip modes check destination filename existence (not file contents). Move modes remove a PC original only after its copy succeeds. "
+                              "Nothing on the phone is deleted."), foreground="#555", wraplength=830).grid(row=15, column=0, columnspan=3, sticky="w", pady=(9, 0))
 
     def _select_mode(self, value):
-        # Checkbuttons act like a radio group while retaining the requested checkbox appearance.
         self.mode.set(value)
 
     def _log(self, text):
@@ -127,9 +124,7 @@ class AdbSyncApp:
     def _adb(self, *args, timeout=60):
         exe = self.adb_path.get().strip() or "adb"
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return subprocess.run([exe, *args], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout,
-                              creationflags=flags)
+        return subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
 
     def _shell(self, command, timeout=60):
         return self._adb("shell", command, timeout=timeout)
@@ -151,7 +146,7 @@ class AdbSyncApp:
 
     def _stop(self):
         self.cancel_event.set()
-        self.status.set("Stopping… waiting for the current ADB operation to finish.")
+        self.status.set("Stopping… waiting for active ADB operation(s) to finish.")
         self.stop_btn.configure(state="disabled")
 
     def _finish(self, message):
@@ -234,9 +229,7 @@ class AdbSyncApp:
             files = list(self._walk_files(src))
             if self.cancel_event.is_set():
                 raise InterruptedError
-            total = len(files)
-            exists_map = {}
-            exists_count = 0
+            total, exists_map, exists_count = len(files), {}, 0
             self.events.put(("scan_progress", (0, max(total, 1), f"Preview scan: 0/{total} files (0%)")))
             for i, local in enumerate(files, 1):
                 if self.cancel_event.is_set():
@@ -244,17 +237,14 @@ class AdbSyncApp:
                 rel = os.path.relpath(local, src).replace("\\", "/")
                 exists = self._remote_exists(posixpath.join(dest, rel))
                 exists_map[rel] = exists
-                if exists:
-                    exists_count += 1
+                exists_count += int(exists)
                 if i % 2 == 0 or i == total:
-                    pct = i * 100 // max(total, 1)
-                    self.events.put(("scan_progress", (i, max(total, 1), f"Preview scan: {i}/{total} files ({pct}%)")))
+                    self.events.put(("scan_progress", (i, max(total, 1), f"Preview scan: {i}/{total} files ({i*100//max(total,1)}%)")))
             if self.cancel_event.is_set():
                 raise InterruptedError
-            self.scan_cache = exists_map
-            self.scan_cache_key = self._cache_key(src, dest)
+            self.scan_cache, self.scan_cache_key = exists_map, self._cache_key(src, dest)
             self.events.put(("log", f"Manual scan cached: {total} files; {exists_count} already exist; {total-exists_count} missing."))
-            self._finish(f"Preview complete: {exists_count} exist; {total-exists_count} missing. Start will reuse this scan without scanning again (unless source, destination, or device changes).")
+            self._finish(f"Preview complete: {exists_count} exist; {total-exists_count} missing. Start will reuse this scan unless the folders/device change.")
         except InterruptedError:
             self._invalidate_cache()
             self._finish("Preview scan stopped; no reusable scan result was saved.")
@@ -271,11 +261,11 @@ class AdbSyncApp:
         mode = self.mode.get() or "copy_skip"
         descriptions = {
             "copy_all": "Copy every source file. Existing phone files with the same path will be overwritten. No existence scan.",
-            "copy_skip": "Copy source files only when the destination path does not already exist. If a completed Preview scan matches these folders/device, it will be reused; otherwise checking and copying run together.",
-            "move_all": "Copy every source file, overwriting same-path phone files, then delete each PC original only after successful copy. No existence scan.",
-            "move_skip": "Copy only files whose destination path is missing, then delete only successfully copied PC originals. If a completed Preview scan matches these folders/device, it will be reused.",
+            "copy_skip": "Copy source files only when the destination path does not already exist. A matching completed Preview scan will be reused.",
+            "move_all": "Copy every source file, then delete each PC original only after successful copy. No existence scan.",
+            "move_skip": "Copy only files whose destination path is missing, then delete only successfully copied PC originals.",
         }
-        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\nContinue?"):
+        if not messagebox.askyesno("Confirm operation", descriptions[mode] + "\n\nAdaptive transfer speed testing will start at 1 worker and may increase to 8. Continue?"):
             return
         cache = None
         if mode in ("copy_skip", "move_skip") and self.scan_cache_key == self._cache_key(src, dest):
@@ -283,6 +273,8 @@ class AdbSyncApp:
         self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache), True)
 
     def _transfer_worker(self, src, dest, mode, cached_scan):
+        copied = skipped = failed = 0
+        bytes_copied = 0
         try:
             self.events.put(("status", "Preparing destination…"))
             self._ensure_remote_dir(dest)
@@ -290,112 +282,135 @@ class AdbSyncApp:
             if self.cancel_event.is_set():
                 raise InterruptedError
             total = len(files)
-            is_move = mode.startswith("move")
-            skip_existing = mode.endswith("skip")
-            cached = cached_scan is not None and skip_existing
+            is_move, skip_existing = mode.startswith("move"), mode.endswith("skip")
             total_source_bytes = sum(os.path.getsize(p) for p in files)
-            copied = skipped = failed = checked = 0
-            bytes_copied = bytes_processed = 0
-            self.events.put(("scan_progress", (0, max(total, 1),
-                f"Scan: {'reusing completed preview' if cached else ('not needed' if not skip_existing else 'checking while copying')}")))
-            self.events.put(("copy_progress", (0, max(total, 1), 0, total_source_bytes,
-                f"Transfer: 0/{total} files · 0 B / {total_source_bytes:,} B")))
+            self.events.put(("copy_progress", (0, max(total, 1), 0, total_source_bytes, f"Transfer: 0/{total} files · 0 B / {total_source_bytes:,} B")))
 
-            # No existence check is needed for overwrite modes. For skip modes without
-            # a manual preview, a producer checks each path and a consumer copies as
-            # soon as a result arrives. The bounded queue keeps memory use modest.
-            if not skip_existing:
-                work_q = queue.Queue()
-                for local in files:
+            # Resolve skip decisions once. A completed manual preview is reused as-is.
+            jobs = []
+            exists_count = 0
+            if skip_existing:
+                cached = cached_scan is not None
+                self.events.put(("scan_progress", (0, max(total, 1), "Scan: reusing completed preview" if cached else "Checking destination files…")))
+                for i, local in enumerate(files, 1):
                     if self.cancel_event.is_set():
-                        break
+                        raise InterruptedError
                     rel = os.path.relpath(local, src).replace("\\", "/")
-                    work_q.put((local, rel, False))
-                work_q.put(None)
-                self.events.put(("scan_progress", (total, max(total, 1), f"Scan: not needed ({total} files queued)")))
-            elif cached:
-                work_q = queue.Queue()
-                for local in files:
-                    if self.cancel_event.is_set():
-                        break
-                    rel = os.path.relpath(local, src).replace("\\", "/")
-                    exists = cached_scan.get(rel, False)
-                    work_q.put((local, rel, exists))
-                work_q.put(None)
-                self.events.put(("scan_progress", (total, max(total, 1), f"Scan: reused manual preview ({total}/{total}, 100%)")))
+                    exists = cached_scan.get(rel, False) if cached else self._remote_exists(posixpath.join(dest, rel))
+                    exists_count += int(exists)
+                    if not exists:
+                        jobs.append((local, rel))
+                    if i % 2 == 0 or i == total:
+                        self.events.put(("scan_progress", (i, max(total, 1), f"Checking destination: {i}/{total} files ({i*100//max(total,1)}%)")))
+                self.events.put(("log", f"Destination check complete: {exists_count} already exist; {len(jobs)} need copying."))
+                skipped = exists_count
             else:
-                work_q = queue.Queue()
-                scan_errors = []
-                def scanner():
-                    try:
-                        for i, local in enumerate(files, 1):
-                            if self.cancel_event.is_set():
-                                break
-                            rel = os.path.relpath(local, src).replace("\\", "/")
-                            exists = self._remote_exists(posixpath.join(dest, rel))
-                            work_q.put((local, rel, exists))
-                            pct = i * 100 // max(total, 1)
-                            self.events.put(("scan_progress", (i, max(total, 1), f"Checking destination: {i}/{total} files ({pct}%)")))
-                    except Exception as e:
-                        scan_errors.append(e)
-                    finally:
-                        work_q.put(None)
-                scan_thread = threading.Thread(target=scanner, daemon=True)
-                scan_thread.start()
+                jobs = [(p, os.path.relpath(p, src).replace("\\", "/")) for p in files]
+                self.events.put(("scan_progress", (total, max(total, 1), f"Scan: not needed ({total} files)")))
 
-            self.events.put(("log", f"Started {mode}: {total} files, {total_source_bytes:,} source bytes. " +
-                ("Reusing manual scan; no second scan." if cached else
-                 ("Checking and copying concurrently." if skip_existing else "Overwrite mode: no existence scan."))))
+            if self.cancel_event.is_set():
+                raise InterruptedError
+            processed = skipped
+            best_rate = None
+            workers = 1
+            index = 0
+            self.events.put(("log", f"Starting adaptive transfer: {len(jobs)} file(s), 1 worker. Each stage tests a larger worker count; at least {MIN_GAIN*100:.0f}% improvement is required to scale up."))
 
-            while True:
+            while index < len(jobs):
                 if self.cancel_event.is_set():
-                    break
-                try:
-                    item = work_q.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    break
-                local, rel, exists = item
-                checked += 1
-                size = os.path.getsize(local)
-                bytes_processed += size
-                remote = posixpath.join(dest, rel)
-                if skip_existing and exists:
-                    skipped += 1
-                    self.events.put(("log", f"SKIPPED (already exists): {rel}"))
-                else:
+                    raise InterruptedError
+                # Each stage samples three files per active worker, reducing noise
+                # while keeping the tuning overhead reasonable.
+                batch_size = min(len(jobs) - index, BATCHES_PER_STAGE * workers)
+                batch = jobs[index:index + batch_size]
+                stage_bytes = sum(os.path.getsize(p) for p, _ in batch)
+                stage_start = time.monotonic()
+                stage_copied = stage_failed = stage_success_bytes = 0
+
+                def do_one(job):
+                    local, rel = job
                     if self.cancel_event.is_set():
-                        break
-                    self.events.put(("status", f"Copying {checked}/{total}: {rel}"))
+                        return (job, 0, "cancelled", None)
+                    remote = posixpath.join(dest, rel)
+                    size = os.path.getsize(local)
                     try:
                         self._push_one(local, remote)
-                        copied += 1
-                        bytes_copied += size
-                        self.events.put(("log", f"COPIED: {rel}"))
                         if is_move:
                             try:
                                 os.remove(local)
-                                self.events.put(("log", f"REMOVED PC ORIGINAL: {rel}"))
                             except OSError as e:
-                                failed += 1
-                                self.events.put(("log", f"COPIED BUT COULD NOT REMOVE SOURCE: {rel} — {e}"))
+                                return (job, size, "copied_remove_failed", str(e))
+                        return (job, size, "copied", None)
                     except Exception as e:
-                        failed += 1
-                        self.events.put(("log", f"FAILED: {rel} — {e}"))
-                pct = checked * 100 // max(total, 1)
-                self.events.put(("copy_progress", (copied + skipped + failed, max(total, 1), bytes_copied,
-                    total_source_bytes, f"Processed: {copied+skipped+failed}/{total} ({pct}%) · Copied: {copied} ({bytes_copied:,} B) · Skipped: {skipped} · Failed: {failed}")))
+                        return (job, 0, "failed", str(e))
 
-            if skip_existing and not cached:
-                scan_thread.join()
-                if scan_errors:
-                    raise RuntimeError(f"Destination scan failed: {scan_errors[0]}")
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(do_one, job) for job in batch]
+                    for future in as_completed(futures):
+                        if self.cancel_event.is_set():
+                            # Let already-running ADB commands finish safely.
+                            pass
+                        job, size, result, error = future.result()
+                        local, rel = job
+                        processed += 1
+                        if result == "copied":
+                            copied += 1
+                            stage_copied += 1
+                            stage_success_bytes += size
+                            bytes_copied += size
+                            self.events.put(("log", f"COPIED: {rel}"))
+                            if is_move:
+                                self.events.put(("log", f"REMOVED PC ORIGINAL: {rel}"))
+                        elif result == "copied_remove_failed":
+                            copied += 1
+                            failed += 1
+                            stage_copied += 1
+                            stage_success_bytes += size
+                            bytes_copied += size
+                            self.events.put(("log", f"COPIED BUT COULD NOT REMOVE SOURCE: {rel} — {error}"))
+                        elif result == "failed":
+                            failed += 1
+                            stage_failed += 1
+                            self.events.put(("log", f"FAILED: {rel} — {error}"))
+                        else:
+                            self.events.put(("log", f"NOT STARTED (stopped): {rel}"))
+                        pct = processed * 100 // max(total, 1)
+                        self.events.put(("copy_progress", (processed, max(total, 1), bytes_copied, total_source_bytes,
+                            f"Processed: {processed}/{total} ({pct}%) · Copied: {copied} ({bytes_copied:,} B) · Skipped: {skipped} · Failed: {failed}")))
+
+                elapsed = max(time.monotonic() - stage_start, 0.001)
+                rate = (stage_success_bytes / elapsed) if stage_success_bytes else 0.0
+                self.events.put(("log", f"Adaptive test: {workers} worker(s), {batch_size} file(s), {stage_success_bytes:,} successfully copied bytes in {elapsed:.1f}s — {rate:,.0f} bytes/sec."))
+                index += batch_size
+
+                if self.cancel_event.is_set():
+                    raise InterruptedError
+                if best_rate is None:
+                    best_rate = rate
+                elif workers > 1:
+                    gain = (rate - best_rate) / max(best_rate, 1)
+                    if gain < MIN_GAIN:
+                        workers -= 1
+                        self.events.put(("log", f"Diminishing returns: gain was {gain*100:.1f}% (below {MIN_GAIN*100:.0f}%). Using {workers} worker(s) for the remaining files."))
+                        # best_rate remains the last accepted stage's rate.
+                    else:
+                        best_rate = rate
+                        self.events.put(("log", f"Scaling accepted: {gain*100:.1f}% faster. Testing {min(workers+1, MAX_WORKERS)} worker(s) next."))
+                if workers < MAX_WORKERS and index < len(jobs) and (best_rate is not None):
+                    # Increase by one for the next measured stage.
+                    if 'gain' not in locals() or gain >= MIN_GAIN or workers == 1:
+                        workers += 1
+                if workers > MAX_WORKERS:
+                    workers = MAX_WORKERS
+                # Reset stage-local comparison marker after each decision.
+                if 'gain' in locals():
+                    del gain
+
             if self.cancel_event.is_set():
                 raise InterruptedError
             self._finish(f"Finished. Copied: {copied} ({bytes_copied:,} bytes); skipped: {skipped}; failed: {failed}.")
         except InterruptedError:
-            self._finish(f"Stopped. Completed copies are kept; remaining files were not processed. Copied: {copied if 'copied' in locals() else 0}; skipped: {skipped if 'skipped' in locals() else 0}; failed: {failed if 'failed' in locals() else 0}.")
+            self._finish(f"Stopped. Completed copies are kept; remaining files were not processed. Copied: {copied}; skipped: {skipped}; failed: {failed}.")
         except Exception as e:
             self._finish(f"Operation failed: {e}")
 
@@ -435,10 +450,7 @@ class AdbSyncApp:
             if not sel:
                 return
             name = listing.get(sel[0])
-            if name == "..":
-                new = posixpath.dirname(current.get().rstrip("/")) or "/"
-            else:
-                new = posixpath.join(current.get().rstrip("/"), name)
+            new = posixpath.dirname(current.get().rstrip("/")) or "/" if name == ".." else posixpath.join(current.get().rstrip("/"), name)
             load(new)
 
         listing.bind("<Double-Button-1>", open_selected)
