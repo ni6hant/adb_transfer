@@ -4,6 +4,7 @@ import queue
 import shutil
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -12,7 +13,21 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "ADB Folder Sync"
-ADB_DEFAULT = "adb"
+def bundled_adb_path():
+    """Return bundled Platform Tools ADB when present, otherwise use PATH."""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(getattr(sys, "_MEIPASS", ""), "platform-tools", "adb.exe"))
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "platform-tools", "adb.exe"))
+    else:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform-tools", "adb.exe"))
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return "adb"
+
+
+ADB_DEFAULT = bundled_adb_path()
 MAX_WORKERS = 8
 BATCHES_PER_STAGE = 3
 MIN_GAIN = 0.12  # Require at least 12% throughput improvement to add workers.
