@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import threading
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -125,12 +126,15 @@ class AdbSyncApp:
 
         log_frame = ttk.LabelFrame(main, text="Activity log", padding=8)
         log_frame.grid(row=14, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
-        log_frame.rowconfigure(0, weight=1)
+        log_frame.rowconfigure(1, weight=1)
         log_frame.columnconfigure(0, weight=1)
+        ttk.Button(log_frame, text="Save diagnostic log…", command=self._save_log).grid(
+            row=0, column=0, sticky="e", pady=(0, 5)
+        )
         self.log = tk.Text(log_frame, height=13, wrap="none", state="disabled", font=("Consolas", 9))
-        self.log.grid(row=0, column=0, sticky="nsew")
+        self.log.grid(row=1, column=0, sticky="nsew")
         yscroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
-        yscroll.grid(row=0, column=1, sticky="ns")
+        yscroll.grid(row=1, column=1, sticky="ns")
         self.log.configure(yscrollcommand=yscroll.set)
         ttk.Label(main, text=("Adaptive mode starts at 3 workers, calibrates with larger samples, and retests occasionally. ETA uses observed transfer speed. "
                               "Skip modes check destination filename existence (not file contents). Move modes remove a PC original only after its copy succeeds. "
@@ -150,17 +154,43 @@ class AdbSyncApp:
             self.runtime_worker_override = bool(self.worker_override.get())
         if self.busy:
             mode = "manual override" if self.runtime_worker_override else "adaptive mode"
+            self._debug(
+                f"Live worker controls changed: mode={mode}, "
+                f"selected={self.runtime_selected_workers}; applies at next batch."
+            )
             self.status.set(f"Worker settings updated — {mode}; changes apply at the next batch.")
+
+    def _save_log(self):
+        path = filedialog.asksaveasfilename(
+            title="Save ADB Folder Sync diagnostic log",
+            defaultextension=".txt",
+            initialfile="ADB_Folder_Sync_diagnostic.log",
+            filetypes=[("Log files", "*.log"), ("Text files", "*.txt"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+        try:
+            content = self.log.get("1.0", "end-1c")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            messagebox.showinfo("Log saved", f"Diagnostic log saved to:\\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Could not save log", str(exc))
 
     def _log(self, text):
         self.log.configure(state="normal")
         # Follow new output only when the reader was already at the bottom.
         _, last = self.log.yview()
         follow_tail = last >= 0.999
-        self.log.insert("end", text + "\n")
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log.insert("end", f"[{stamp}] {text}\n")
         if follow_tail:
             self.log.see("end")
         self.log.configure(state="disabled")
+
+    def _debug(self, text):
+        """Thread-safe diagnostic log helper."""
+        self.events.put(("log", f"DEBUG: {text}"))
 
     def _browse_adb(self):
         p = filedialog.askopenfilename(title="Select adb.exe", filetypes=[("ADB executable", "adb.exe"), ("All files", "*.*")])
@@ -184,7 +214,28 @@ class AdbSyncApp:
         if args and args[0] != "devices" and self.device:
             command.extend(["-s", self.device])
         command.extend(args)
-        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
+        started = time.monotonic()
+        self._debug(f"ADB command started (timeout={timeout}s): {subprocess.list2cmdline(command)}")
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=timeout, creationflags=flags
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.monotonic() - started
+            self._debug(f"ADB command TIMED OUT after {elapsed:.1f}s: {subprocess.list2cmdline(command)}")
+            raise
+        except Exception as exc:
+            self._debug(f"ADB command could not start: {type(exc).__name__}: {exc}")
+            raise
+        elapsed = time.monotonic() - started
+        stdout = (result.stdout or "").strip()
+        stderr = (result.stderr or "").strip()
+        self._debug(
+            f"ADB command finished rc={result.returncode} in {elapsed:.2f}s; "
+            f"stdout={stdout[:1500]!r}; stderr={stderr[:1500]!r}"
+        )
+        return result
 
     def _shell(self, command, timeout=60):
         return self._adb("shell", command, timeout=timeout)
@@ -220,20 +271,32 @@ class AdbSyncApp:
 
     def _connect_worker(self):
         try:
-            r = self._adb("devices", timeout=20)
+            self._debug("Starting phone detection.")
+            r = self._adb("devices", "-l", timeout=20)
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "Could not run ADB.")
+                raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "Could not run ADB.")
             devices = []
+            states = []
             for line in r.stdout.splitlines()[1:]:
                 bits = line.strip().split()
-                if len(bits) >= 2 and bits[1] == "device":
-                    devices.append(bits[0])
+                if len(bits) >= 2:
+                    states.append((bits[0], bits[1], " ".join(bits[2:])))
+                    if bits[1] == "device":
+                        devices.append(bits[0])
+            self._debug(f"ADB device table: {states!r}")
             self.events.put(("devices", devices))
             if not devices:
-                self._finish("No authorized phone found. Enable USB debugging and accept the phone's authorization prompt.")
+                if any(state == "unauthorized" for _, state, _ in states):
+                    self._finish("Phone detected but UNAUTHORIZED. Unlock it and accept the USB debugging prompt.")
+                elif any(state == "offline" for _, state, _ in states):
+                    self._finish("Phone is listed as OFFLINE. Reconnect the cable and restart ADB, then detect again.")
+                else:
+                    self._finish("No authorized phone found. Check USB debugging, cable, USB driver, and authorization prompt.")
             elif len(devices) == 1:
+                self._debug(f"Exactly one authorized device: {devices[0]}")
                 self._finish(f"Connected to {devices[0]}")
             else:
+                self._debug(f"Multiple authorized devices found: {devices!r}")
                 self._finish(f"Found {len(devices)} phones. Select one from the dropdown.")
         except Exception as e:
             self.events.put(("devices", []))
@@ -307,10 +370,20 @@ class AdbSyncApp:
             raise RuntimeError(r.stderr.strip() or f"Could not create {remote_dir}")
 
     def _push_one(self, local, remote):
+        try:
+            size = os.path.getsize(local)
+        except OSError:
+            size = -1
+        self._debug(f"PUSH begin: local={local!r}, remote={remote!r}, size={self._format_size(size) if size >= 0 else 'unknown'}")
         self._ensure_remote_dir(posixpath.dirname(remote))
         result = self._adb("push", local, remote, timeout=900)
         if result.returncode != 0:
-            raise RuntimeError((result.stderr or result.stdout).strip() or "ADB push failed")
+            detail = (result.stderr or result.stdout).strip() or "ADB push failed without an error message"
+            self._debug(f"PUSH failed: local={local!r}, remote={remote!r}, rc={result.returncode}, detail={detail!r}")
+            raise RuntimeError(detail)
+        output = (result.stdout or "").strip()
+        if output:
+            self._debug(f"PUSH succeeded: {output[:1000]}")
 
     def _scan(self):
         try:
@@ -409,7 +482,14 @@ class AdbSyncApp:
         bytes_copied = attempted_bytes = 0
         try:
             self.events.put(("status", "Preparing destination…"))
+            self._debug(
+                f"Transfer starting: device={self.device!r}, source={src!r}, "
+                f"destination={dest!r}, mode={mode!r}, delete_policy={delete_policy!r}, "
+                f"override_at_start={worker_override}, selected_workers_at_start={selected_workers}"
+            )
+            self._debug(f"ADB executable configured as: {self.adb_path.get().strip() or 'adb'!r}")
             self._ensure_remote_dir(dest)
+            self._debug(f"Destination directory is ready: {dest}")
             files = list(self._walk_files(src))
             if self.cancel_event.is_set():
                 raise InterruptedError
@@ -597,6 +677,7 @@ class AdbSyncApp:
                     batch = make_batch(index, test_workers)
                     rate = process_batch(batch, test_workers, "Adaptive calibration")
                     index += len(batch)
+                    self.events.put(("log", f"Adaptive measurement: tested={workers} worker(s), throughput={self._format_size(rate)}/sec."))
                     if best_rate is None:
                         best_rate = rate
                         if workers < MAX_WORKERS and index < len(jobs):
@@ -605,6 +686,7 @@ class AdbSyncApp:
                             auto_calibrated = True
                     else:
                         gain = (rate - best_rate) / max(best_rate, 1)
+                        self.events.put(("log", f"Adaptive comparison: {workers} workers vs prior best; gain={gain*100:.1f}%, required={MIN_GAIN*100:.0f}%."))
                         if gain >= MIN_GAIN:
                             best_rate = rate
                             self.events.put(("log", f"Calibration accepted: {workers} workers are {gain*100:.1f}% faster."))
@@ -630,6 +712,7 @@ class AdbSyncApp:
 
                 if probe:
                     gain = (rate - best_rate) / max(best_rate or 0, 1)
+                    self.events.put(("log", f"Periodic comparison: {test_workers} workers vs current best; gain={gain*100:.1f}%, required={MIN_GAIN*100:.0f}%."))
                     if gain >= MIN_GAIN:
                         consecutive_probe_wins += 1
                         self.events.put(("log", f"Extra worker test: {gain*100:.1f}% faster ({consecutive_probe_wins}/2 confirmations)."))
@@ -664,7 +747,8 @@ class AdbSyncApp:
         except InterruptedError:
             self._finish(f"Stopped. Completed copies are kept; remaining files were not processed. Copied: {copied}; skipped: {skipped}; failed: {failed}.")
         except Exception as e:
-            self._finish(f"Operation failed: {e}")
+            self._debug(f"TRANSFER ABORTED: {type(e).__name__}: {e}")
+            self._finish(f"Operation failed: {type(e).__name__}: {e}")
 
     def _browse_phone(self):
         if not self.device:
