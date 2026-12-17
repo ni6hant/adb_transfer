@@ -1,6 +1,7 @@
 import os
 import posixpath
 import queue
+import shutil
 import shlex
 import subprocess
 import threading
@@ -34,6 +35,8 @@ class AdbSyncApp:
         self.device_options = []
         self.mode = tk.StringVar(value="copy_skip")
         self.selected_workers = tk.IntVar(value=3)
+        self.worker_display = tk.IntVar(value=3)
+        self.move_delete_policy = tk.StringVar(value="as_copied")
         self.worker_override = tk.BooleanVar(value=False)
         self.worker_config_lock = threading.Lock()
         self.runtime_selected_workers = 3
@@ -79,6 +82,11 @@ class AdbSyncApp:
         ]
         for i, (value, label) in enumerate(modes):
             ttk.Checkbutton(mode_frame, text=label, variable=self.mode, onvalue=value, offvalue="", command=lambda v=value: self._select_mode(v)).grid(row=i, column=0, sticky="w", pady=2)
+            if value == "move_all":
+                policy_frame = ttk.Frame(mode_frame)
+                policy_frame.grid(row=i, column=1, sticky="w", padx=(10, 0))
+                ttk.Radiobutton(policy_frame, text="Delete each file as it is copied", variable=self.move_delete_policy, value="as_copied").pack(side="left", padx=(0, 10))
+                ttk.Radiobutton(policy_frame, text="Wait until the whole move finishes, then delete source folder", variable=self.move_delete_policy, value="after_all").pack(side="left")
 
         actions = ttk.Frame(main)
         actions.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 8))
@@ -105,16 +113,15 @@ class AdbSyncApp:
         self.worker_buttons = []
         for count in range(1, MAX_WORKERS + 1):
             button = ttk.Radiobutton(worker_frame, text=str(count), value=count,
-                                     variable=self.selected_workers, style="Toolbutton",
-                                     command=self._worker_selection_changed)
+                                     variable=self.worker_display, style="Toolbutton",
+                                     command=lambda n=count: self._worker_button_clicked(n))
             button.pack(side="left", padx=1)
             self.worker_buttons.append(button)
         self.override_check = ttk.Checkbutton(worker_frame, text="Override auto worker calculation",
                                               variable=self.worker_override,
                                               command=self._worker_selection_changed)
         self.override_check.pack(side="left", padx=(12, 6))
-        self.workers_status = tk.StringVar(value="Workers active: 0 / 3")
-        ttk.Label(worker_frame, textvariable=self.workers_status, font=("Segoe UI", 9, "bold")).pack(side="right", padx=6)
+        ttk.Label(worker_frame, text="Highlighted number = current worker count").pack(side="right", padx=6)
 
         log_frame = ttk.LabelFrame(main, text="Activity log", padding=8)
         log_frame.grid(row=14, column=0, columnspan=3, sticky="nsew", pady=(6, 0))
@@ -132,9 +139,12 @@ class AdbSyncApp:
     def _select_mode(self, value):
         self.mode.set(value)
 
+    def _worker_button_clicked(self, count):
+        self.selected_workers.set(count)
+        self._worker_selection_changed()
+
     def _worker_selection_changed(self):
-        # Called on the Tk thread; the transfer thread reads this protected snapshot
-        # between batches so changes take effect without restarting the operation.
+        # Settings are read between batches, so controls remain live during transfer.
         with self.worker_config_lock:
             self.runtime_selected_workers = max(1, min(MAX_WORKERS, int(self.selected_workers.get())))
             self.runtime_worker_override = bool(self.worker_override.get())
@@ -348,7 +358,8 @@ class AdbSyncApp:
         descriptions = {
             "copy_all": "Copy every source file. Existing phone files with the same path will be overwritten. No existence scan.",
             "copy_skip": "Copy source files only when the destination path does not already exist. A matching completed Preview scan will be reused.",
-            "move_all": "Copy every source file, then delete each PC original only after successful copy. No existence scan.",
+            "move_all": ("Copy every source file without scanning. Delete each PC file after its copy succeeds." if self.move_delete_policy.get() == "as_copied" else
+                         "Copy every source file without scanning. Keep the entire PC source folder until every file has copied successfully, then delete the folder."),
             "move_skip": "Copy only files whose destination path is missing, then delete only successfully copied PC originals.",
         }
         override = self.worker_override.get()
@@ -363,7 +374,8 @@ class AdbSyncApp:
         cache = None
         if mode in ("copy_skip", "move_skip") and self.scan_cache_key == self._cache_key(src, dest):
             cache = dict(self.scan_cache or {})
-        self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache, override, selected_workers), True)
+        delete_policy = self.move_delete_policy.get()
+        self._start_worker(lambda: self._transfer_worker(src, dest, mode, cache, override, selected_workers, delete_policy), True)
 
     @staticmethod
     def _format_size(num_bytes):
@@ -392,7 +404,7 @@ class AdbSyncApp:
         parts.append(f"{seconds}s")
         return " ".join(parts)
 
-    def _transfer_worker(self, src, dest, mode, cached_scan, worker_override=False, selected_workers=3):
+    def _transfer_worker(self, src, dest, mode, cached_scan, worker_override=False, selected_workers=3, delete_policy="as_copied"):
         copied = skipped = failed = 0
         bytes_copied = attempted_bytes = 0
         try:
@@ -404,6 +416,7 @@ class AdbSyncApp:
 
             total = len(files)
             is_move, skip_existing = mode.startswith("move"), mode.endswith("skip")
+            defer_source_delete = (mode == "move_all" and delete_policy == "after_all")
             total_source_bytes = sum(os.path.getsize(p) for p in files)
             self.events.put(("copy_progress", (0, max(total, 1), 0, total_source_bytes,
                 f"Transfer: 0/{total} files · ETA: calculating…")))
@@ -442,7 +455,7 @@ class AdbSyncApp:
             best_rate = None
             consecutive_probe_wins = 0
             next_retest_at = 1000
-            first_probe = True
+            next_probe_time = 0.0
             if worker_override:
                 workers = max(1, min(MAX_WORKERS, int(selected_workers)))
                 self.events.put(("log", f"Manual worker override enabled: using exactly {workers} worker(s); automatic tuning is off."))
@@ -486,7 +499,7 @@ class AdbSyncApp:
                         size = os.path.getsize(local)
                         try:
                             self._push_one(local, posixpath.join(dest, rel))
-                            if is_move:
+                            if is_move and not defer_source_delete:
                                 try:
                                     os.remove(local)
                                 except OSError as exc:
@@ -515,7 +528,7 @@ class AdbSyncApp:
                             bytes_copied += size
                             stage_success_bytes += size
                             self.events.put(("log", f"COPIED: {rel}"))
-                            if is_move:
+                            if is_move and not defer_source_delete:
                                 self.events.put(("log", f"REMOVED PC ORIGINAL: {rel}"))
                         elif result == "copied_remove_failed":
                             copied += 1
@@ -576,7 +589,8 @@ class AdbSyncApp:
                     auto_calibrated = False
                     consecutive_probe_wins = 0
                     next_retest_at = processed + 1000
-                    self.events.put(("log", f"Adaptive mode resumed, starting from {workers} worker(s)."))
+                    next_probe_time = 0.0  # Run a fresh calibration immediately after override is turned off.
+                    self.events.put(("log", f"Adaptive mode resumed, starting from {workers} worker(s). Re-running worker tests."))
 
                 if not auto_calibrated:
                     test_workers = workers
@@ -602,10 +616,13 @@ class AdbSyncApp:
                             self.events.put(("log", f"Calibration plateau: {gain*100:.1f}% improvement. Keeping {workers-1} workers."))
                             workers = max(1, workers - 1)
                             auto_calibrated = True
+                            next_retest_at = processed + 1000
+                            next_probe_time = time.monotonic() + 120
+                            self.events.put(("log", "Worker speed checks paused for 2 minutes after diminishing returns."))
                     last_reported_workers = test_workers
                     continue
 
-                probe = (processed >= next_retest_at and workers < MAX_WORKERS)
+                probe = (processed >= next_retest_at and time.monotonic() >= next_probe_time and workers < MAX_WORKERS)
                 test_workers = workers + 1 if probe else workers
                 batch = make_batch(index, test_workers)
                 rate = process_batch(batch, test_workers, "Periodic tuning test" if probe else "Transfer")
@@ -625,12 +642,24 @@ class AdbSyncApp:
                         consecutive_probe_wins = 0
                         self.events.put(("log", f"No reliable gain ({gain*100:.1f}%). Keeping {workers} workers."))
                     next_retest_at = processed + 1000
+                    next_probe_time = time.monotonic() + 120
+                    self.events.put(("log", "Next worker speed check will be no sooner than 2 minutes from now."))
                 elif rate > 0:
                     best_rate = rate if best_rate is None else (0.75 * best_rate + 0.25 * rate)
                 last_reported_workers = workers
 
             if self.cancel_event.is_set():
                 raise InterruptedError
+            if defer_source_delete:
+                if failed == 0 and copied == len(jobs):
+                    try:
+                        shutil.rmtree(src)
+                        self.events.put(("log", "All files copied successfully; deleted the PC source folder."))
+                    except OSError as exc:
+                        failed += 1
+                        self.events.put(("log", f"All files copied, but the PC source folder could not be deleted: {exc}"))
+                else:
+                    self.events.put(("log", "Source folder retained because not every file copied successfully."))
             self._finish(f"Finished. Copied: {copied} ({self._format_size(bytes_copied)}); skipped: {skipped}; failed: {failed}.")
         except InterruptedError:
             self._finish(f"Stopped. Completed copies are kept; remaining files were not processed. Copied: {copied}; skipped: {skipped}; failed: {failed}.")
@@ -704,7 +733,9 @@ class AdbSyncApp:
                     self.scan_progress_label.set(label)
                 elif kind == "workers_status":
                     active, configured = value
-                    self.workers_status.set(f"Workers active: {active} / {configured}")
+                    # Highlight the configured pool size; it is also the live setting
+                    # the user can change with the numbered buttons.
+                    self.worker_display.set(max(1, min(MAX_WORKERS, configured)))
                 elif kind == "copy_progress":
                     current, total, done_bytes, total_bytes, label = value
                     self.copy_progress["maximum"] = total
@@ -715,7 +746,7 @@ class AdbSyncApp:
                     self._log(value)
                     self.busy = False
                     self._set_buttons(True)
-                    self.workers_status.set("Workers active: 0 / idle")
+                    # Keep the last selected/current worker count highlighted after completion.
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
